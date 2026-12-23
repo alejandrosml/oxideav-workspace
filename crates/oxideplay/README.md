@@ -76,6 +76,13 @@ curves are not tone-mapped yet.
 
 Decoded pictures wait in a queue of at most 240 frames or 512 MiB.
 
+Experimental, off by default, not yet tried on a Mac: with
+`--hwaccel` and `OXIDEPLAY_SURFACES=1`, macOS hardware decoders leave
+their pictures in their `CVPixelBuffer`s and the player draws them from
+there, without copying them out and uploading them again. A line on
+stderr says whether that works; a picture that cannot be imported is
+shown from a copy, and the line gives the reason.
+
 ## Atomic seek anchoring
 
 When the user presses `←` / `→` (or drags the egui seek bar), the engine

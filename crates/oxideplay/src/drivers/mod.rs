@@ -29,6 +29,8 @@ pub mod sdl2_root;
 #[cfg(feature = "sdl2")]
 pub mod sdl2_video;
 
+#[cfg(all(target_os = "macos", feature = "winit"))]
+mod metal_import;
 #[cfg(feature = "winit")]
 pub mod winit_video;
 #[cfg(feature = "winit")]

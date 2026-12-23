@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxideav_core::{CodecParameters, Error, Result, VideoFrame};
+use oxideav_core::{CodecParameters, Error, Result, SurfaceFrame, VideoFrame};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -290,6 +290,13 @@ impl VideoEngine for WinitVideoEngine {
     fn present(&mut self, frame: &VideoFrame) -> Result<()> {
         if let Some(v) = self.app.video.as_mut() {
             v.render(frame)?;
+        }
+        Ok(())
+    }
+
+    fn present_surface(&mut self, picture: &SurfaceFrame) -> Result<()> {
+        if let Some(v) = self.app.video.as_mut() {
+            v.render_surface(picture)?;
         }
         Ok(())
     }

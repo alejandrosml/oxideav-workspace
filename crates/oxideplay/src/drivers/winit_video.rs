@@ -9,7 +9,9 @@ use std::sync::Arc;
 #[cfg(feature = "egui")]
 use crate::drivers::winit_overlay::OverlayUi;
 use crate::drivers::yuv_pass::{SourceShape, YuvPass, samples_deep_textures, wanted_features};
-use oxideav_core::{CodecParameters, ColorSignal, Error, PixelFormat, Result, VideoFrame};
+use oxideav_core::{
+    CodecParameters, ColorSignal, Error, PixelFormat, Result, SurfaceFrame, VideoFrame,
+};
 
 pub struct VideoRenderer {
     device: wgpu::Device,
@@ -17,6 +19,9 @@ pub struct VideoRenderer {
     surface: wgpu::Surface<'static>,
     surface_cfg: wgpu::SurfaceConfiguration,
     yuv: YuvPass,
+    /// Draws pictures out of the decoder's own buffers.
+    #[cfg(target_os = "macos")]
+    importer: crate::drivers::metal_import::Importer,
     /// The window we render into. Kept so the overlay can ask for
     /// scale factor + winit input each frame.
     window: Arc<winit::window::Window>,
@@ -153,6 +158,8 @@ impl VideoRenderer {
             surface,
             surface_cfg,
             yuv,
+            #[cfg(target_os = "macos")]
+            importer: Default::default(),
             window,
             #[cfg(feature = "egui")]
             overlay,
@@ -243,6 +250,38 @@ impl VideoRenderer {
             .upload(&self.device, &self.queue, frame, self.source);
         self.compose(target);
         Ok(())
+    }
+
+    /// Show a picture still in the decoder's own buffer: drawn from
+    /// there when this device can, from a copy otherwise.
+    pub fn render_surface(&mut self, picture: &SurfaceFrame) -> Result<()> {
+        let Some(target) = self.acquire()? else {
+            return Ok(());
+        };
+        if !self.import(picture) {
+            let frame = picture.to_video_frame()?;
+            self.yuv
+                .upload(&self.device, &self.queue, &frame, self.source);
+        }
+        self.compose(target);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn import(&mut self, picture: &SurfaceFrame) -> bool {
+        self.importer.show(
+            &self.device,
+            &self.queue,
+            &mut self.yuv,
+            picture,
+            self.source,
+        )
+    }
+
+    /// No kind of surface is imported on this system.
+    #[cfg(not(target_os = "macos"))]
+    fn import(&mut self, _picture: &SurfaceFrame) -> bool {
+        false
     }
 
     /// Show the last picture again, with the overlay in its current
