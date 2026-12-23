@@ -9,6 +9,9 @@
 //! pictures larger than the adapter's texture limit take the software
 //! conversion to 8-bit 4:2:0.
 //!
+//! [`YuvPass::show`] draws from textures somebody else filled, with the
+//! chroma samples interleaved: a hardware decoder's own buffers.
+//!
 //! The textures keep the last picture, so [`YuvPass::draw`] can repeat
 //! it — while paused, or after a resize — without a new upload.
 
@@ -36,7 +39,8 @@ struct PlaneLayout {
 }
 
 struct PlaneSet {
-    layout: PlaneLayout,
+    /// `None` for textures handed to [`YuvPass::show`].
+    layout: Option<PlaneLayout>,
     textures: [wgpu::Texture; 3],
     bind_group: wgpu::BindGroup,
 }
@@ -46,6 +50,8 @@ const UNIFORM_FLOATS: usize = 20;
 
 pub struct YuvPass {
     pipeline: wgpu::RenderPipeline,
+    /// The same, reading Cb and Cr from one two-channel texture.
+    interleaved: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
@@ -133,31 +139,33 @@ impl YuvPass {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuv-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |fragment| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("yuv-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("yuv-sampler"),
@@ -174,7 +182,8 @@ impl YuvPass {
         });
 
         Self {
-            pipeline,
+            pipeline: pipeline("fs"),
+            interleaved: pipeline("fs_interleaved"),
             bind_group_layout,
             sampler,
             uniform_buffer,
@@ -240,6 +249,32 @@ impl YuvPass {
         self.picture = (w, h);
     }
 
+    /// Whether 16-bit textures can be drawn from.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn samples_deep_textures(&self) -> bool {
+        self.deep_textures
+    }
+
+    /// Draw from `luma` and `chroma` (interleaved Cb, Cr) from now on,
+    /// textures that hold a whole picture of `shape` at `depth`. They
+    /// are kept until the next picture. Nothing is copied.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn show(
+        &mut self,
+        device: &wgpu::Device,
+        luma: wgpu::Texture,
+        chroma: wgpu::Texture,
+        shape: SourceShape,
+        depth: SampleDepth,
+    ) {
+        let (w, h) = (shape.width, shape.height);
+        let (range, matrix) = resolve(shape.signal, shape.format, w, h);
+        self.rows = yuv_to_rgb_rows(range, matrix, depth);
+        self.chroma_scale = chroma_scale(shape.format, w, h);
+        self.picture = (w, h);
+        self.planes = Some(self.plane_set(device, None, [luma, chroma.clone(), chroma]));
+    }
+
     /// Fit the picture into a `width × height` target (letterbox /
     /// pillarbox) and write the uniform block. Call once per submit,
     /// before [`draw`](Self::draw).
@@ -283,7 +318,10 @@ impl YuvPass {
             multiview_mask: None,
         });
         if let Some(planes) = self.planes.as_ref() {
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(match planes.layout {
+                Some(_) => &self.pipeline,
+                None => &self.interleaved,
+            });
             pass.set_bind_group(0, &planes.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -327,7 +365,11 @@ impl YuvPass {
 
     /// (Re)create the plane textures when their format or size changes.
     fn ensure_planes(&mut self, device: &wgpu::Device, layout: PlaneLayout) {
-        if self.planes.as_ref().is_some_and(|p| p.layout == layout) {
+        if self
+            .planes
+            .as_ref()
+            .is_some_and(|p| p.layout == Some(layout))
+        {
             return;
         }
         let textures = layout.dims.map(|(width, height)| {
@@ -346,6 +388,15 @@ impl YuvPass {
                 view_formats: &[],
             })
         });
+        self.planes = Some(self.plane_set(device, Some(layout), textures));
+    }
+
+    fn plane_set(
+        &self,
+        device: &wgpu::Device,
+        layout: Option<PlaneLayout>,
+        textures: [wgpu::Texture; 3],
+    ) -> PlaneSet {
         let views = textures
             .each_ref()
             .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
@@ -370,11 +421,11 @@ impl YuvPass {
                 },
             ],
         });
-        self.planes = Some(PlaneSet {
+        PlaneSet {
             layout,
             textures,
             bind_group,
-        });
+        }
     }
 
     fn write_planes(&self, queue: &wgpu::Queue, layout: PlaneLayout, planes: &[VideoPlane]) {
@@ -770,6 +821,106 @@ mod tests {
         small.upload(&gpu.device, &gpu.queue, &frame, s);
         assert_flat(&draw(&gpu, &small, 101, 75), [255, 0, 0], "downscaled");
         assert!(small.warned_downscale);
+    }
+
+    /// Pictures in a decoder's own layout, chroma interleaved and 10-bit
+    /// samples in the high bits, look like the copies they replace.
+    #[test]
+    fn interleaved_textures_draw_like_uploaded_planes() {
+        let Some(gpu) = gpu() else {
+            eprintln!("no GPU adapter — skipping");
+            return;
+        };
+        use wgpu::TextureFormat as T;
+        let texture = |format: T, (w, h): (u32, u32), texel: &[u8]| {
+            let size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            gpu.queue.write_texture(
+                texture.as_image_copy(),
+                &texel.repeat((w * h) as usize),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * texel.len() as u32),
+                    rows_per_image: None,
+                },
+                size,
+            );
+            texture
+        };
+        let mut formats = vec![(PixelFormat::Yuv420P, 0, T::R8Unorm, T::Rg8Unorm)];
+        if gpu.deep {
+            formats.push((PixelFormat::Yuv420P10Le, 2, T::R16Unorm, T::Rg16Unorm));
+        }
+        let new_pass = || YuvPass::new(&gpu.device, T::Rgba8Unorm, gpu.max_dim, gpu.deep);
+        let (mut copied, mut shown) = (new_pass(), new_pass());
+        for (format, shift, r, rg) in formats {
+            for full in [false, true] {
+                let signal = ColorSignal::from_code_points(9, 16, 9, full);
+                for codes in [
+                    [63, 102, 240],
+                    [16, 128, 128],
+                    [235, 128, 128],
+                    [90, 60, 170],
+                ] {
+                    let codes = codes.map(|c: u16| c << shift);
+                    let (w, h) = (33, 17);
+                    let s = shape(format, w, h, signal);
+                    copied.upload(&gpu.device, &gpu.queue, &flat(format, w, h, codes, 0), s);
+                    let deep = shift > 0;
+                    let texel = |codes: &[u16]| -> Vec<u8> {
+                        let word = |&c: &u16| {
+                            if deep {
+                                (c << 6).to_le_bytes()
+                            } else {
+                                [c as u8, 0]
+                            }
+                        };
+                        let keep = if deep { 2 } else { 1 };
+                        codes
+                            .iter()
+                            .flat_map(|c| word(c)[..keep].to_vec())
+                            .collect()
+                    };
+                    let dims = plane_dims(format, w, h);
+                    let depth = if deep {
+                        SampleDepth::HIGH_BITS
+                    } else {
+                        SampleDepth::EIGHT
+                    };
+                    shown.show(
+                        &gpu.device,
+                        texture(r, dims[0], &texel(&codes[..1])),
+                        texture(rg, dims[1], &texel(&codes[1..])),
+                        s,
+                        depth,
+                    );
+                    let want = draw(&gpu, &copied, w, h);
+                    let got = draw(&gpu, &shown, w, h);
+                    for (g, w) in got.iter().zip(&want) {
+                        let far = g.iter().zip(w).any(|(a, b)| a.abs_diff(*b) > 1);
+                        assert!(!far, "{format:?} full={full} {codes:?}: {g:?} != {w:?}");
+                    }
+                }
+            }
+        }
+        // Back to an upload: the pass goes back to its own textures.
+        let white = flat(PixelFormat::Yuv420P, 16, 16, [235, 128, 128], 0);
+        let s = shape(PixelFormat::Yuv420P, 16, 16, ColorSignal::unspecified());
+        shown.upload(&gpu.device, &gpu.queue, &white, s);
+        assert_flat(&draw(&gpu, &shown, 16, 16), [255; 3], "upload after show");
     }
 
     /// The paused player redraws without a new upload: the picture must

@@ -53,15 +53,30 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    // Map viewport coords to content-texture coords, centered.
-    let uv = (in.viewport - uni.content_scale.zw) * uni.content_scale.xy;
+    let uv = content_uv(in);
     let chroma_uv = uv * uni.chroma_scale.xy;
-    let yuv = vec4<f32>(
-        textureSample(y_tex, samp, uv).r,
+    let chroma = vec2<f32>(
         textureSample(u_tex, samp, chroma_uv).r,
         textureSample(v_tex, samp, chroma_uv).r,
-        1.0,
     );
+    return shade(uv, textureSample(y_tex, samp, uv).r, chroma);
+}
+
+// Cb and Cr interleaved in one two-channel texture, bound as `u_tex`.
+@fragment
+fn fs_interleaved(in: VsOut) -> @location(0) vec4<f32> {
+    let uv = content_uv(in);
+    let chroma = textureSample(u_tex, samp, uv * uni.chroma_scale.xy).rg;
+    return shade(uv, textureSample(y_tex, samp, uv).r, chroma);
+}
+
+// Viewport coords to content-texture coords, centered.
+fn content_uv(in: VsOut) -> vec2<f32> {
+    return (in.viewport - uni.content_scale.zw) * uni.content_scale.xy;
+}
+
+fn shade(uv: vec2<f32>, luma: f32, chroma: vec2<f32>) -> vec4<f32> {
+    let yuv = vec4<f32>(luma, chroma, 1.0);
     // Bars: outside the letterboxed rectangle → opaque black.
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);

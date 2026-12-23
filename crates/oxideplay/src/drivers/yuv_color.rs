@@ -23,6 +23,14 @@ impl SampleDepth {
         bits: 8,
         texel_bits: 8,
     };
+    /// Samples of any depth in the high bits of 16-bit texels. Read as
+    /// 16-bit samples: exact in limited range, whose levels scale with
+    /// the depth, and dimmer by at most 0.1 % in full range (10 bits).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub const HIGH_BITS: Self = Self {
+        bits: 16,
+        texel_bits: 16,
+    };
 }
 
 /// The range and matrix to draw with, every field the stream left open
