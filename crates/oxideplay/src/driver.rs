@@ -5,7 +5,7 @@
 //! polls events from it, and asks it what the current master-clock position
 //! is (which is usually driven by the audio output rate).
 
-use oxideav_core::{AudioFrame, ChannelLayout, CodecParameters, Result, VideoFrame};
+use oxideav_core::{AudioFrame, ChannelLayout, CodecParameters, Result, SurfaceFrame, VideoFrame};
 use std::time::Duration;
 
 /// Snapshot of player state passed to the on-screen overlay each
@@ -83,6 +83,13 @@ pub trait OutputDriver {
     /// Present one decoded video frame. A headless/audio-only driver
     /// should simply discard the frame.
     fn present_video(&mut self, frame: &VideoFrame) -> Result<()>;
+
+    /// Present one picture still in the decoder's own buffer. Only
+    /// comes up when the player asked for such pictures; a driver that
+    /// cannot draw from one shows a copy.
+    fn present_surface(&mut self, picture: &SurfaceFrame) -> Result<()> {
+        self.present_video(&picture.to_video_frame()?)
+    }
 
     /// Queue a decoded audio frame for playback. The driver is expected
     /// to own its audio callback and consume this buffer as samples are
@@ -181,6 +188,9 @@ pub trait OutputDriver {
 impl<D: OutputDriver + ?Sized> OutputDriver for Box<D> {
     fn present_video(&mut self, frame: &VideoFrame) -> Result<()> {
         (**self).present_video(frame)
+    }
+    fn present_surface(&mut self, picture: &SurfaceFrame) -> Result<()> {
+        (**self).present_surface(picture)
     }
     fn queue_audio(&mut self, frame: &AudioFrame) -> Result<()> {
         (**self).queue_audio(frame)

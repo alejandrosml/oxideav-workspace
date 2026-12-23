@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use oxideav_core::{AudioFrame, ChannelLayout, CodecParameters, Result, VideoFrame};
+use oxideav_core::{AudioFrame, ChannelLayout, CodecParameters, Result, SurfaceFrame, VideoFrame};
 
 use crate::driver::{OutputDriver, OverlayState, PlayerEvent};
 
@@ -25,6 +25,11 @@ use crate::driver::{OutputDriver, OverlayState, PlayerEvent};
 /// `--vo none`).
 pub trait VideoEngine: Send {
     fn present(&mut self, frame: &VideoFrame) -> Result<()>;
+    /// Present a picture still in the decoder's own buffer. Default:
+    /// copy it out and [`present`](Self::present) the copy.
+    fn present_surface(&mut self, picture: &SurfaceFrame) -> Result<()> {
+        self.present(&picture.to_video_frame()?)
+    }
     /// Drain any queued user-input events (keyboard, close button).
     /// Audio-only engines return an empty Vec.
     fn poll_events(&mut self) -> Vec<PlayerEvent> {
@@ -156,6 +161,13 @@ impl OutputDriver for Composite {
     fn present_video(&mut self, frame: &VideoFrame) -> Result<()> {
         match self.video.as_mut() {
             Some(v) => v.present(frame),
+            None => Ok(()),
+        }
+    }
+
+    fn present_surface(&mut self, picture: &SurfaceFrame) -> Result<()> {
+        match self.video.as_mut() {
+            Some(v) => v.present_surface(picture),
             None => Ok(()),
         }
     }

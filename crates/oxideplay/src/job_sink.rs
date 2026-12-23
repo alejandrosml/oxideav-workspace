@@ -10,7 +10,9 @@
 use std::sync::mpsc::SyncSender;
 
 use oxideav::pipeline::{BarrierKind, JobSink};
-use oxideav_core::{CodecParameters, Error, Frame, MediaType, Packet, Result, StreamInfo};
+use oxideav_core::{
+    CodecParameters, Error, Frame, MediaType, Packet, Result, StreamInfo, SurfaceKind,
+};
 
 use crate::engine::EngineMsg;
 
@@ -21,6 +23,8 @@ use crate::engine::EngineMsg;
 /// on the main thread inside the engine.
 pub struct ChannelSink {
     tx: SyncSender<EngineMsg>,
+    /// Native picture buffers to ask the decoder for.
+    surfaces: Vec<SurfaceKind>,
     debug: bool,
     seen_audio: usize,
     seen_video: usize,
@@ -34,10 +38,17 @@ impl ChannelSink {
             .is_some();
         Self {
             tx,
+            surfaces: Vec::new(),
             debug,
             seen_audio: 0,
             seen_video: 0,
         }
+    }
+
+    /// Ask the decoder for pictures in its own buffers, of these kinds.
+    pub fn with_surfaces(mut self, kinds: Vec<SurfaceKind>) -> Self {
+        self.surfaces = kinds;
+        self
     }
 }
 
@@ -61,6 +72,10 @@ impl JobSink for ChannelSink {
             "oxideplay: @display sink needs decoded frames; \
              remove `codec` or set it to the source codec with a decoder",
         ))
+    }
+
+    fn accepted_surfaces(&self) -> &[SurfaceKind] {
+        &self.surfaces
     }
 
     fn write_frame(&mut self, kind: MediaType, frame: &Frame) -> Result<()> {

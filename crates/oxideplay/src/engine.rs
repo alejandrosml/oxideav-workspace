@@ -29,7 +29,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use oxideav::pipeline::{BarrierKind, ExecutorHandle};
-use oxideav_core::{CodecParameters, Error, Frame, MediaType, Result, StreamInfo, VideoFrame};
+use oxideav_core::{CodecParameters, Error, Frame, MediaType, Result, StreamInfo};
 
 use crate::driver::{OutputDriver, OverlayState, PlayerEvent, SeekDir};
 use crate::media_controls::{MediaCommand, MediaControls, PlaybackState, TrackInfo};
@@ -519,12 +519,27 @@ impl PlayerEngine {
     }
 
     fn current_video_queue_cap(&self) -> usize {
-        let frame_bytes = self.video_queue.back().map_or(0, |q| {
-            q.frame.planes.iter().map(|p| p.data.len()).sum::<usize>()
+        let frame_bytes = self.video_queue.back().map_or(0, |q| match &q.frame {
+            Frame::Video(v) => v.planes.iter().map(|p| p.data.len()).sum::<usize>(),
+            _ => self.surface_bytes(),
         });
         let audio_short = self.audio_stream.is_some()
             && self.driver.audio_queue_len_samples() < u64::from(self.audio_rate) / 2;
         Self::video_queue_cap(frame_bytes, audio_short)
+    }
+
+    /// Memory a queued surface keeps busy: about that of the frame it
+    /// converts to, which the stream describes.
+    fn surface_bytes(&self) -> usize {
+        let p = self.video_stream.as_ref().map(|s| &s.params);
+        let described = p.and_then(|p| Some((p.pixel_format?, p.width?, p.height?)));
+        described.map_or(0, |(format, w, h)| {
+            let plane = |i| {
+                let rows = format.plane_dimensions(i, w, h)?.1 as usize;
+                Some(format.plane_row_bytes(i, w)? * rows)
+            };
+            (0..format.plane_count()).filter_map(plane).sum()
+        })
     }
 
     /// Hand the clock over when the audio cannot drive it.
@@ -616,8 +631,8 @@ impl PlayerEngine {
                             }
                             self.driver.queue_audio(&af)?;
                         }
-                        Frame::Video(vf) => {
-                            if let Some(p) = vf.pts {
+                        frame @ (Frame::Video(_) | Frame::Surface(_)) => {
+                            if let Some(p) = frame.pts() {
                                 self.last_video_pts = Some(p);
                             }
                             // Decoders are responsible for emitting frames
@@ -629,7 +644,7 @@ impl PlayerEngine {
                             // real-time path and the hash sink can just
                             // append in arrival order now.
                             self.video_queue.push_back(QueuedVideo {
-                                frame: vf,
+                                frame,
                                 params: self.pending_video_params.take(),
                             });
                         }
@@ -698,7 +713,7 @@ impl PlayerEngine {
         let Some(vf) = self.video_queue.front().map(|q| &q.frame) else {
             return Ok(());
         };
-        let pts_secs = match (vf.pts, video_tb) {
+        let pts_secs = match (vf.pts(), video_tb) {
             (Some(p), Some(tb)) => tb.seconds_of(p),
             _ => 0.0,
         };
@@ -709,8 +724,7 @@ impl PlayerEngine {
         };
         if target <= now + epsilon {
             let vf = self.pop_video().unwrap();
-            self.last_video_presented_pts = vf.pts;
-            self.driver.present_video(&vf)?;
+            self.present(&vf)?;
         }
         Ok(())
     }
@@ -762,9 +776,18 @@ impl PlayerEngine {
         }
     }
 
+    fn present(&mut self, picture: &Frame) -> Result<()> {
+        self.last_video_presented_pts = picture.pts();
+        match picture {
+            Frame::Video(v) => self.driver.present_video(v),
+            Frame::Surface(s) => self.driver.present_surface(s),
+            _ => Ok(()),
+        }
+    }
+
     /// Take the next queued video frame, re-planning the driver first
     /// when it is the first frame of a new shape.
-    fn pop_video(&mut self) -> Option<VideoFrame> {
+    fn pop_video(&mut self) -> Option<Frame> {
         let q = self.video_queue.pop_front()?;
         if let Some(p) = q.params {
             self.apply_video_params(p);
@@ -802,7 +825,7 @@ impl PlayerEngine {
     fn next_video_target(&self) -> Option<Duration> {
         let tb = self.video_stream.as_ref().map(|s| s.time_base)?;
         let vf = &self.video_queue.front()?.frame;
-        let p = vf.pts?;
+        let p = vf.pts()?;
         let secs = tb.seconds_of(p);
         if !secs.is_finite() || secs < 0.0 {
             return None;
@@ -815,8 +838,7 @@ impl PlayerEngine {
     /// engine has no real-time deadline (`--vo hash`).
     fn drain_video_queue(&mut self) -> Result<()> {
         while let Some(vf) = self.pop_video() {
-            self.last_video_presented_pts = vf.pts;
-            self.driver.present_video(&vf)?;
+            self.present(&vf)?;
         }
         Ok(())
     }
@@ -832,7 +854,7 @@ impl PlayerEngine {
         while self.video_queue.len() > 1
             && let Some(front) = self.video_queue.front()
         {
-            let pts_secs = front.frame.pts.map(|p| tb.seconds_of(p)).unwrap_or(0.0);
+            let pts_secs = front.frame.pts().map(|p| tb.seconds_of(p)).unwrap_or(0.0);
             let target = Duration::from_secs_f64(pts_secs.max(0.0));
             if target + VIDEO_FRAME_MAX_BEHIND < now {
                 // Dropped, but a shape it carried still applies.
@@ -1087,7 +1109,9 @@ impl FreeRun {
 
 /// One decoded picture waiting in the engine's video queue.
 struct QueuedVideo {
-    frame: VideoFrame,
+    /// [`Frame::Video`], or [`Frame::Surface`] when the player asked for
+    /// the decoder's own buffers.
+    frame: Frame,
     /// The stream's new shape when this is the first frame after a
     /// mid-stream change.
     params: Option<CodecParameters>,

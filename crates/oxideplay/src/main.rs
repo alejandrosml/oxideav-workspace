@@ -24,6 +24,8 @@ mod media_controls;
 mod playback_tests;
 #[cfg(test)]
 mod stream_params_tests;
+#[cfg(test)]
+mod surface_tests;
 mod timings;
 #[cfg(not(target_os = "fullrust"))]
 mod tui;
@@ -263,6 +265,22 @@ fn print_ao_help() {
             println!("  {:<10} {:<13} {}", d.name(), status, d.description());
         }
     }
+}
+
+/// Native picture buffers to ask the decoder for, so its pictures are
+/// drawn where they are instead of copied out and uploaded again.
+///
+/// Off unless `OXIDEPLAY_SURFACES=1`: the import has yet to prove itself
+/// on real machines. Only hardware decoders have such buffers, so it
+/// takes `--hwaccel` as well for the codecs decoded in Rust by default.
+/// Whatever driver ends up on screen, a picture it
+/// cannot import is shown from a copy.
+fn importable_surfaces() -> Vec<oxideav_core::SurfaceKind> {
+    #[cfg(all(target_os = "macos", feature = "winit"))]
+    if std::env::var("OXIDEPLAY_SURFACES").is_ok_and(|v| v == "1") {
+        return vec![oxideav_core::SurfaceKind::CvPixelBuffer];
+    }
+    Vec::new()
 }
 
 /// Construct the composite driver from `--vo` and `--ao` selections.
@@ -557,7 +575,7 @@ fn run(cli: Cli) -> oxideav_core::Result<()> {
 
     // Set up the executor → engine channel + the sink.
     let (tx, rx) = mpsc::sync_channel::<EngineMsg>(FRAME_CAP);
-    let sink = Box::new(ChannelSink::new(tx));
+    let sink = Box::new(ChannelSink::new(tx).with_surfaces(importable_surfaces()));
 
     // Spawn the executor on a background thread. From now on, the
     // engine drives — driver lifetime stays on the main thread (winit
