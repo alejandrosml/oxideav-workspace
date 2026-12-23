@@ -59,6 +59,23 @@ window / audio output); `--threads N` sets the budget explicitly
 An interactive terminal shows a one-line status bar. When stdout is
 piped, the player sends periodic progress messages to stderr.
 
+## Picture path (winit + wgpu)
+
+Planar YUV pictures go to the GPU as they leave the decoder: each plane
+is uploaded from the frame's own buffer at its own stride, 8-bit planes
+into `R8Unorm` textures and 10 / 12 / 16-bit ones into `R16Unorm` when
+the adapter can filter it. RGB, palette and semi-planar pictures, and
+those larger than the adapter's texture limit, are converted to 8-bit
+4:2:0 first.
+
+The shader applies the range and matrix the stream signals
+(`CodecParameters::color_signal`, or the frame's own record). What the
+stream leaves open is resolved as limited range (full for the `YuvJ*`
+labels) and BT.601 up to 1024 x 576, BT.709 above. PQ and HLG transfer
+curves are not tone-mapped yet.
+
+Decoded pictures wait in a queue of at most 240 frames or 512 MiB.
+
 ## Atomic seek anchoring
 
 When the user presses `←` / `→` (or drags the egui seek bar), the engine
@@ -66,10 +83,11 @@ issues an `ExecutorHandle::seek(...)` and waits for the matching
 `BarrierKind::SeekFlush { landed_pts, time_base, .. }` from the
 pipeline. The clock origin is then re-anchored at exactly
 `landed_pts × time_base`, so the position display reads the new time
-the instant the barrier fires — no waiting for the first post-seek
-audio packet, no 50-200 ms guess offset between the video keyframe
-(≤ target) and the next audio packet (≥ target). Subsequent drift
-reflects only real-time elapsed since the seek.
+the instant the barrier fires, and the audio still queued from the old
+position is dropped — no waiting for the first post-seek audio packet,
+no 50-200 ms guess offset between the video keyframe (≤ target) and the
+next audio packet (≥ target). Subsequent drift reflects only real-time
+elapsed since the seek.
 
 ## On-screen overlay (winit + wgpu)
 
